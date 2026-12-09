@@ -69,17 +69,21 @@ internal object OfflineAutoDownload {
             true
         } == true
         candidates += embedded
-        fun isEligible(stream: StreamItem): Boolean =
-            stream.playableDirectUrl?.isSupportedDownloadUrl() == true &&
-                !item.hasRejectedSizeSource(stream) &&
-                OfflineQualityPolicy.rejectionReason(stream, item.durationMinutes, item.isEpisode) == null
-        if (candidates.none(::isEligible)) {
+        val sizeEligible: (StreamItem) -> Boolean = { !item.hasRejectedSizeSource(it) }
+        val comparator = offlineSourceComparator(failedUrl = item.sourceUrl.takeIf { item.sourceRefreshAttempts > 0 })
+        fun rejection(stream: StreamItem): String? = OfflineQualityPolicy.rejectionReason(
+            stream, item.durationMinutes, item.isEpisode, item.allow1080pForAttempt,
+        )
+        if (candidates.none { it.hasDirectDownloadUrl() && sizeEligible(it) && rejection(it) == null }) {
             // Match the existing playback preparation path for configured, cached sources.
             PlayerSettingsRepository.ensureLoaded()
             val prepared = mutableListOf<StreamItem>()
             withTimeoutOrNull(20_000L) {
                 DirectDebridStreamPreparer.prepare(
-                    streams = candidates.filter { it.isInstalledAddonStream && OfflineQualityPolicy.rejectionReason(it, item.durationMinutes, item.isEpisode) == null },
+                    streams = candidates.filter {
+                        it.isInstalledAddonStream && !it.hasDirectDownloadUrl() &&
+                            rejection(it) in listOf(null, OfflineQualityPolicy.UnknownQuality)
+                    },
                     season = item.seasonNumber, episode = item.episodeNumber,
                     playerSettings = PlayerSettingsRepository.uiState.value,
                     installedAddonNames = targets.map { it.addonName }.toSet(),
@@ -87,11 +91,13 @@ internal object OfflineAutoDownload {
             }
             candidates += prepared
         }
-        val eligible = candidates.filter(::isEligible)
-        val selected = eligible.minWithOrNull(offlineSourceComparator(
-            failedUrl = item.sourceUrl.takeIf { item.sourceRefreshAttempts > 0 },
-        ))
-        return OfflineSourceResult(selected, if (selected == null) sourceFailureSummary(item, candidates, failedProviders, searchCompleted) else null)
+        val selection = selectOfflineSource(
+            candidates.filter(sizeEligible), item.durationMinutes, item.isEpisode, item.allow1080pForAttempt, comparator,
+        )
+        val selected = selection.match?.stream
+        return OfflineSourceResult(selected, if (selected == null) {
+            sourceFailureSummary(item, candidates, failedProviders, searchCompleted, selection.probeRejections)
+        } else null)
     }
 
     suspend fun enqueue(
@@ -119,10 +125,7 @@ internal object OfflineAutoDownload {
             }
         } ?: return "Stream search timed out. Try again."
 
-        val candidates = loaded.allStreams.filter { stream ->
-            stream.playableDirectUrl != null && OfflineQualityPolicy.rejectionReason(stream, durationMinutes, season != null) == null
-        }
-        val preferred = candidates.minWithOrNull(offlineSourceComparator())
+        val preferred = selectOfflineSource(loaded.allStreams, durationMinutes, season != null).match
             ?: return "No downloadable stream meets your quality and size limits."
 
         val result = DownloadsRepository.enqueueFromStream(
@@ -130,10 +133,56 @@ internal object OfflineAutoDownload {
             parentMetaType = parentMetaType, title = title, logo = logo,
             poster = poster, background = background, seasonNumber = season,
             episodeNumber = episode, episodeTitle = episodeTitle,
-            episodeThumbnail = episodeThumbnail, durationMinutes = durationMinutes, stream = preferred,
+            episodeThumbnail = episodeThumbnail, durationMinutes = durationMinutes, stream = preferred.stream,
+            verifiedHeight = preferred.verifiedHeight,
         )
         return result.toastMessage()
     }
+}
+
+private data class OfflineSourceMatch(val stream: StreamItem, val verifiedHeight: Int? = null)
+
+private data class OfflineSourceSelection(
+    val match: OfflineSourceMatch?,
+    val probeRejections: Map<StreamItem, String> = emptyMap(),
+)
+
+private fun StreamItem.hasDirectDownloadUrl(): Boolean = playableDirectUrl?.isSupportedDownloadUrl() == true
+
+private suspend fun selectOfflineSource(
+    candidates: List<StreamItem>,
+    durationMinutes: Int?,
+    isEpisode: Boolean,
+    allow1080p: Boolean = false,
+    comparator: Comparator<StreamItem> = offlineSourceComparator(),
+): OfflineSourceSelection {
+    val direct = candidates.filter(StreamItem::hasDirectDownloadUrl)
+    fun rejection(stream: StreamItem, verifiedHeight: Int? = null): String? =
+        OfflineQualityPolicy.rejectionReason(stream, durationMinutes, isEpisode, allow1080p, verifiedHeight)
+    val known = direct.filter { rejection(it) == null }.minWithOrNull(comparator)
+    val unlabelled = direct.filter { stream ->
+        (known == null || (offlineProviderPriority(stream) < offlineProviderPriority(known) &&
+            comparator.compare(stream, known) < 0)) && rejection(stream) == OfflineQualityPolicy.UnknownQuality
+    }.sortedWith(comparator)
+        .distinctBy { it.playableDirectUrl to it.behaviorHints.proxyHeaders?.request }
+        .take(8)
+
+    val probeRejections = mutableMapOf<StreamItem, String>()
+    val verified = mutableListOf<OfflineSourceMatch>()
+    withTimeoutOrNull(25_000L) {
+        for (stream in unlabelled) {
+            if (OfflineWifiPlatform.restrictionLabel() != null) break
+            val metadata = probeOfflineVideo(stream) ?: continue
+            val measured = stream.copy(behaviorHints = stream.behaviorHints.copy(
+                videoSize = metadata.totalBytes ?: stream.behaviorHints.videoSize,
+            ))
+            val reason = rejection(measured, metadata.height)
+            if (reason == null) verified += OfflineSourceMatch(measured, metadata.height)
+            else probeRejections[stream] = reason
+        }
+    }
+    val selected = verified.minWithOrNull { first, second -> comparator.compare(first.stream, second.stream) }
+    return OfflineSourceSelection(selected ?: known?.let { OfflineSourceMatch(it) }, probeRejections)
 }
 
 internal data class OfflineSourceResult(val stream: StreamItem?, val error: String?)
@@ -156,17 +205,27 @@ internal fun offlineProviderPriority(stream: StreamItem): Int {
     }
 }
 
-internal fun sourceFailureSummary(item: DownloadItem, candidates: List<StreamItem>, failedProviders: Int, searchCompleted: Boolean): String {
+private fun sourceFailureSummary(
+    item: DownloadItem,
+    candidates: List<StreamItem>,
+    failedProviders: Int,
+    searchCompleted: Boolean,
+    probeRejections: Map<StreamItem, String>,
+): String {
     val direct = candidates.filter { it.playableDirectUrl?.isSupportedDownloadUrl() == true }
     val blocked = direct.filter { item.hasRejectedSizeSource(it) }
-    val reasons = (direct - blocked.toSet()).mapNotNull { OfflineQualityPolicy.rejectionReason(it, item.durationMinutes, item.isEpisode) }
+    val reasons = (direct - blocked.toSet()).mapNotNull {
+        probeRejections[it] ?: OfflineQualityPolicy.rejectionReason(it, item.durationMinutes, item.isEpisode, item.allow1080pForAttempt)
+    }
     val size = reasons.count { it.contains("size limit") }
-    val unknown = reasons.count { it.contains("unknown") }
-    val quality = reasons.size - size - unknown
+    val unknown = reasons.count { it == OfflineQualityPolicy.UnknownQuality }
+    val excluded = reasons.count { it == OfflineQualityPolicy.ExcludedQuality }
+    val quality = reasons.size - size - unknown - excluded
     return buildString {
         append("${candidates.size} sources; ${direct.size} direct")
         if (size + blocked.size > 0) append(" · ${size + blocked.size} oversized")
-        if (unknown > 0) append(" · $unknown unknown quality")
+        if (unknown > 0) append(" · $unknown unverified quality")
+        if (excluded > 0) append(" · $excluded 4K/UHD/remux excluded")
         if (quality > 0) append(" · $quality above quality limit")
         if (failedProviders > 0) append(" · $failedProviders provider errors")
         if (!searchCompleted) append(" · search timed out")

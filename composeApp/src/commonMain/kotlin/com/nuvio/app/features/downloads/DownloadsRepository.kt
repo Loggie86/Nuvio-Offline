@@ -136,10 +136,11 @@ object DownloadsRepository {
         episodeThumbnail: String?,
         durationMinutes: Int? = null,
         stream: StreamItem,
+        verifiedHeight: Int? = null,
     ): DownloadEnqueueResult {
         ensureLoaded()
 
-        if (OfflineQualityPolicy.rejectionReason(stream, durationMinutes, seasonNumber != null) != null) {
+        if (OfflineQualityPolicy.rejectionReason(stream, durationMinutes, seasonNumber != null, verifiedHeight = verifiedHeight) != null) {
             return DownloadEnqueueResult.QualityRestricted
         }
 
@@ -286,13 +287,20 @@ object DownloadsRepository {
             .forEach(::resumeDownload)
     }
 
-    fun resumeDownload(downloadId: String) {
+    fun resumeDownload(downloadId: String) = resumeDownload(downloadId, allow1080p = false)
+
+    private fun resumeDownload(downloadId: String, allow1080p: Boolean) {
         ensureLoaded()
         val item = _uiState.value.items.firstOrNull { it.id == downloadId } ?: return
         if (item.status != DownloadStatus.Paused && item.status != DownloadStatus.Failed && item.status != DownloadStatus.Queued) return
 
+        if (allow1080p && !OfflineQualityPolicy.canAllow1080p(item)) return
+
         val reset = item.copy(
             status = DownloadStatus.Queued,
+            allow1080pForAttempt = allow1080p || (item.status != DownloadStatus.Failed && item.allow1080pForAttempt),
+            resolvingSource = allow1080p || item.resolvingSource ||
+                (item.status == DownloadStatus.Failed && item.allow1080pForAttempt),
             errorMessage = null,
             localFileUri = null,
             updatedAtEpochMs = DownloadsClock.nowEpochMs(),
@@ -308,6 +316,10 @@ object DownloadsRepository {
 
     fun retryDownload(downloadId: String) {
         resumeDownload(downloadId)
+    }
+
+    internal fun retryEpisodeAllowing1080p(downloadId: String) {
+        resumeDownload(downloadId, allow1080p = true)
     }
 
     internal fun reattachBackgroundDownload(downloadId: String) {
@@ -486,6 +498,7 @@ object DownloadsRepository {
                     if (current.status != DownloadStatus.Downloading) return@mutateItem current
                     current.copy(
                         status = DownloadStatus.Completed,
+                        allow1080pForAttempt = false,
                         localFileUri = localFileUri,
                         downloadedBytes = if (totalBytes != null && totalBytes > 0L) {
                             totalBytes
@@ -638,7 +651,7 @@ private object DownloadsCodec {
         )
 }
 
-private fun sanitizeRequestHeaders(headers: Map<String, String>?): Map<String, String> =
+internal fun sanitizeRequestHeaders(headers: Map<String, String>?): Map<String, String> =
     headers
         .orEmpty()
         .mapNotNull { (key, value) ->

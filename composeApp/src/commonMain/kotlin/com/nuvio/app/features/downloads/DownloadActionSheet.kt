@@ -37,6 +37,7 @@ import nuvio.composeapp.generated.resources.action_resume
 import nuvio.composeapp.generated.resources.action_retry
 import nuvio.composeapp.generated.resources.compose_action_pause
 import nuvio.composeapp.generated.resources.cw_action_go_to_details
+import nuvio.composeapp.generated.resources.downloads_retry_allow_1080p
 import org.jetbrains.compose.resources.stringResource
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -47,6 +48,7 @@ internal fun DownloadActionSheet(
     onDismiss: () -> Unit,
     onPlay: () -> Unit,
     onToggleTransfer: () -> Unit,
+    onRetryAllowing1080p: () -> Unit,
     onOpenDetails: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -99,6 +101,13 @@ internal fun DownloadActionSheet(
                     icon = Icons.Rounded.Refresh,
                     title = stringResource(Res.string.action_retry),
                     onClick = { dismissAfter(onToggleTransfer) },
+                )
+            }
+            if (OfflineQualityPolicy.canAllow1080p(item)) {
+                NuvioBottomSheetActionRow(
+                    icon = Icons.Rounded.Download,
+                    title = stringResource(Res.string.downloads_retry_allow_1080p),
+                    onClick = { dismissAfter(onRetryAllowing1080p) },
                 )
             }
             NuvioBottomSheetActionRow(

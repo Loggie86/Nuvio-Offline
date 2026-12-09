@@ -59,6 +59,7 @@ data class DownloadItem(
     val sizeFallbackAttempts: Int? = null,
     val rejectedSizeSources: List<String> = emptyList(),
     val sourceCandidateKey: String? = null,
+    val allow1080pForAttempt: Boolean = false,
 ) {
     val isEpisode: Boolean
         get() = seasonNumber != null && episodeNumber != null

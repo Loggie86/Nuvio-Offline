@@ -644,6 +644,7 @@
     <string name="downloads_pause_all">Pause all</string>
     <string name="downloads_resume_all">Resume all</string>
     <string name="downloads_section_active">Active</string>
+    <string name="downloads_retry_allow_1080p">Retry and allow 1080p once</string>
     <string name="downloads_section_downloaded">Downloaded</string>
     <string name="downloads_show_downloads">Show Downloads</string>
     <string name="downloads_speed">%1$s/s</string>

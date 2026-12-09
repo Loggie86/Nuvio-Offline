@@ -5,8 +5,7 @@ import com.nuvio.app.features.streams.StreamBadgeSettingsStorage
 
 /**
  * Offline-only source restrictions. These never affect ordinary playback.
- * Resolution is inferred from provider metadata; the download pipeline does
- * not transcode a 4K file into a smaller one.
+ * Resolution can come from provider labels or inspected video tracks.
  */
 internal object OfflineQualityPolicy {
     var maxHeight: Int = 1080
@@ -45,27 +44,44 @@ internal object OfflineQualityPolicy {
         return (sizePreset.toLong() * 1024 * 1024 * 1024 * minutes / 100L / 60L)
     }
 
-    fun rejectionReason(stream: StreamItem, durationMinutes: Int? = null, isEpisode: Boolean = false): String? {
+    const val UnknownQuality = "Download quality could not be verified."
+    const val ExcludedQuality = "4K, UHD and remux files are excluded from offline downloads."
+
+    fun canAllow1080p(item: DownloadItem): Boolean {
+        ensureLoaded()
+        return maxHeight == 720 && item.isEpisode && item.smartDownload && item.status == DownloadStatus.Failed
+    }
+
+    fun rejectionReason(
+        stream: StreamItem,
+        durationMinutes: Int? = null,
+        isEpisode: Boolean = false,
+        allow1080p: Boolean = false,
+        verifiedHeight: Int? = null,
+    ): String? {
         ensureLoaded()
         val raw = stream.clientResolve?.stream?.raw
         val label = listOfNotNull(stream.name, stream.title, stream.description, stream.behaviorHints.filename,
             raw?.filename, raw?.torrentName, raw?.parsed?.resolution, raw?.parsed?.quality,
-            stream.clientResolve?.filename, stream.debridCacheStatus?.cachedName).joinToString(" ").lowercase().replace('_', ' ')
+            stream.clientResolve?.filename, stream.debridCacheStatus?.cachedName,
+            stream.playableDirectUrl?.substringBefore('?')?.substringAfterLast('/')).joinToString(" ").lowercase().replace('_', ' ')
         if (Regex("""\b(remux|blu[ -]?ray\s*remux|2160[pi]?|3840\s*[x×]\s*2160|4k|uhd|4320[pi]?|8k)\b""").containsMatchIn(label)) {
-            return "4K, UHD and remux files are excluded from offline downloads."
+            return ExcludedQuality
         }
-        val detected = when {
+        val detected = verifiedHeight ?: when {
             Regex("""\b(1080\s*[pi]|1920\s*[x×]\s*1080|fhd|full[ -]?hd)\b""").containsMatchIn(label) || raw?.parsed?.resolution?.trim() == "1080" -> 1080
             Regex("""\b(720\s*[pi]|1280\s*[x×]\s*720|hd)\b""").containsMatchIn(label) || raw?.parsed?.resolution?.trim() == "720" -> 720
             Regex("""\b(480\s*[pi]|576\s*[pi]|sd)\b""").containsMatchIn(label) -> 480
             else -> null
         }
-        if (detected == null) return "Download quality is unknown. Choose a stream labelled 720p or 1080p."
-        if (detected > maxHeight) return "Only ${maxHeight}p or lower is permitted for offline downloads."
         val size = reportedDownloadSize(stream)
         if (size != null && size > maxBytes(durationMinutes, isEpisode)) {
             return "This file exceeds your duration-adjusted download size limit."
         }
+        if (detected == null) return UnknownQuality
+        if (detected > 1080) return ExcludedQuality
+        val limit = if (allow1080p) 1080 else maxHeight
+        if (detected > limit) return "Only ${limit}p or lower is permitted for offline downloads."
         return null
     }
 }

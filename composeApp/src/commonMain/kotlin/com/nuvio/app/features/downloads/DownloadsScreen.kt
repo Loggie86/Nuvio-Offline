@@ -173,6 +173,7 @@ fun DownloadsScreen(
         onDismiss = { actionsItemId = null },
         onPlay = { actionsItem?.let(onOpenDownload) },
         onToggleTransfer = { actionsItem?.toggleTransfer() },
+        onRetryAllowing1080p = { actionsItem?.id?.let(DownloadsRepository::retryEpisodeAllowing1080p) },
         onOpenDetails = { actionsItem?.let(onOpenDetails) },
         onDelete = { deleteItemId = actionsItem?.id },
     )
